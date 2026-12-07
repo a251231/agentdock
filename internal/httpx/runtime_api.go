@@ -23,6 +23,7 @@ func registerRuntimeAPI(mux *http.ServeMux, runtime runtimeapi.Runtime, cfg conf
 	mux.HandleFunc("/internal/runtime/analytics", h)
 	mux.HandleFunc("/internal/runtime/overview", h)
 	mux.HandleFunc("/internal/runtime/diagnostics", h)
+	mux.HandleFunc(runtimeapi.HealthPath, h)
 	mux.HandleFunc("/internal/runtime/capabilities", h)
 	mux.HandleFunc("/internal/runtime/skills", h)
 	mux.HandleFunc("/internal/runtime/skills/", h)
@@ -30,45 +31,21 @@ func registerRuntimeAPI(mux *http.ServeMux, runtime runtimeapi.Runtime, cfg conf
 	mux.HandleFunc("/internal/runtime/plugins/", h)
 	mux.HandleFunc("/internal/runtime/tasks", h)
 	mux.HandleFunc("/internal/runtime/tasks/", h)
-	mux.HandleFunc("/internal/runtime/evolve", h)
 	mux.HandleFunc(runtimeapi.ResourceLibraryPath, h)
 	mux.HandleFunc("/internal/runtime/mcp", h)
 	mux.HandleFunc("/internal/runtime/mcp/", h)
 }
 
 func runtimeAPIHandler(runtime runtimeapi.Runtime, cfg config.Config, oauthStore *auth.OAuthStore) http.HandlerFunc {
-	authorizer := auth.Bearer{Token: cfg.AuthToken}
-	authRequired := cfg.AuthRequired()
-	publicURLConfigured := strings.TrimSpace(cfg.OAuthServerURL) != ""
+	guard := newRuntimeAccessGuard(cfg, oauthStore)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !runtimeapi.MethodAllowed(r.Method, r.URL.Path) {
 			w.Header().Set("Allow", runtimeapi.AllowHeader(r.URL.Path))
 			writeRuntimeAPIError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 			return
 		}
-		if !authRequired {
-			// 已配置公网 Origin（如 Quick Tunnel / 反向代理）但未启用认证时，
-			// 绝不允许任何无凭证请求触达管理面，防止公网或本地回环中继越权调用。
-			if publicURLConfigured {
-				writeRuntimeAPIError(w, http.StatusForbidden, "AUTH_REQUIRED_FOR_PUBLIC_EXPOSURE", "runtime API requires authentication when AGENTDOCK_SERVER_URL is configured")
-				return
-			}
-			if !isDirectLoopbackRequest(r) {
-				writeRuntimeAPIError(w, http.StatusForbidden, "LOCAL_ACCESS_REQUIRED", "runtime API requires local access or authentication")
-				return
-			}
-		} else {
-			if !validateRuntimeRequestOriginAndHost(r, cfg) {
-				writeRuntimeAPIError(w, http.StatusForbidden, "UNTRUSTED_ORIGIN_OR_HOST", "runtime API rejected untrusted Host or Origin")
-				return
-			}
-			staticOK := cfg.AuthToken != "" && authorizer.Authorized(r)
-			oauthOK := authorizedOAuth(r, cfg, oauthStore)
-			if !staticOK && !oauthOK {
-				setBearerChallenge(w, cfg, r, strings.TrimSpace(r.Header.Get("Authorization")) != "")
-				writeRuntimeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
-				return
-			}
+		if !guard.authorize(w, r, "runtime API") {
+			return
 		}
 
 		if runtimeRequiresJSONContentType(r) && !hasJSONContentType(r) {
@@ -110,7 +87,6 @@ func runtimeRequiresJSONContentType(r *http.Request) bool {
 	cleanPath := strings.TrimSuffix(r.URL.Path, "/")
 	return cleanPath == "/internal/runtime/mcp" ||
 		cleanPath == "/internal/runtime/mcp/oauth/callback" ||
-		cleanPath == "/internal/runtime/evolve" ||
 		cleanPath == runtimeapi.ResourceLibraryPath
 }
 
@@ -135,6 +111,8 @@ func writeRuntimeAPIHandlerError(w http.ResponseWriter, err error) {
 			status = http.StatusBadRequest
 		case "not_found":
 			status = http.StatusNotFound
+		case "timeout":
+			status = http.StatusGatewayTimeout
 		}
 		writeRuntimeAPIError(w, status, toolErr.Code, toolErr.Message)
 		return
